@@ -1,0 +1,262 @@
+<!doctype html>
+<html lang="ko">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <title>Polymarket 15m Up Price (BTC/ETH/SOL/XRP)</title>
+  <style>
+    body { font-family: system-ui, -apple-system, Segoe UI, Roboto, Arial, sans-serif; margin: 24px; }
+    h1 { font-size: 18px; margin-bottom: 12px; }
+    .grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; }
+    .card { border: 1px solid #ddd; border-radius: 10px; padding: 12px; }
+    .sym { font-weight: 700; font-size: 16px; }
+    .price { font-size: 28px; font-weight: 800; margin-top: 6px; }
+    .meta { color: #555; font-size: 12px; margin-top: 8px; line-height: 1.4; }
+    .row { display:flex; gap:8px; align-items:center; flex-wrap:wrap; }
+    .badge { font-size: 12px; padding: 2px 8px; border-radius: 999px; background: #f3f3f3; }
+    .ok { background:#e9f7ef; }
+    .warn { background:#fff4e5; }
+    .err { background:#fdecea; }
+    .small { font-size: 12px; color:#444; margin-top: 14px; }
+    select { padding: 4px 8px; }
+    code { background:#f6f6f6; padding: 2px 4px; border-radius: 6px; }
+  </style>
+</head>
+<body>
+  <h1>Polymarket 15분 마켓 UP(YES) 가격 — 실시간(CLOB WebSocket)</h1>
+
+  <div class="row">
+    <span class="badge" id="connBadge">WS: disconnected</span>
+    <label class="small">표시가격:
+      <select id="priceMode">
+        <option value="ask" selected>Best Ask (즉시 매수)</option>
+        <option value="mid">Mid (Bid/Ask 중간)</option>
+        <option value="bid">Best Bid (즉시 매도)</option>
+      </select>
+    </label>
+    <span class="small" id="lastRefresh"></span>
+  </div>
+
+  <div class="grid" id="grid"></div>
+
+  <div class="small">
+    동작 원리: <code>Gamma API</code>로 “현재 활성 15m 이벤트/마켓” 탐색 → UP(YES) 토큰ID 추출 → <code>CLOB WebSocket</code> market 채널로 asset_id 구독 → book 업데이트 수신 즉시 UI 갱신.
+  </div>
+
+<script>
+  const GAMMA = "https://gamma-api.polymarket.com";
+  const CLOB_WSS = "wss://ws-subscriptions-clob.polymarket.com/ws/market"; // docs 예시 형태
+  const SYMBOLS = [
+    { key: "btc", label: "Bitcoin",  slugPrefix: "btc-updown-15m-" },
+    { key: "eth", label: "Ethereum", slugPrefix: "eth-updown-15m-" },
+    { key: "sol", label: "Solana",   slugPrefix: "sol-updown-15m-" },
+    { key: "xrp", label: "XRP",      slugPrefix: "xrp-updown-15m-" },
+  ];
+
+  const state = {
+    markets: {},   // key -> { slug, eventId, marketId(conditionId), upTokenId, title }
+    books: {},     // tokenId -> { bid, ask, tsMs }
+    ws: null,
+  };
+
+  const grid = document.getElementById("grid");
+  const connBadge = document.getElementById("connBadge");
+  const priceMode = document.getElementById("priceMode");
+  const lastRefresh = document.getElementById("lastRefresh");
+
+  function fmtPrice(p) {
+    if (p == null || Number.isNaN(p)) return "—";
+    return (p * 100).toFixed(1) + "%";
+  }
+
+  function nowKSTString() {
+    // 브라우저 로컬타임을 그대로 표시(한국이면 KST). 필요하면 Intl로 고정 가능.
+    return new Date().toLocaleString();
+  }
+
+  function setBadge(kind, text) {
+    connBadge.className = "badge " + (kind || "");
+    connBadge.textContent = text;
+  }
+
+  function render() {
+    grid.innerHTML = "";
+    for (const s of SYMBOLS) {
+      const m = state.markets[s.key];
+      const tokenId = m?.upTokenId;
+      const book = tokenId ? state.books[tokenId] : null;
+
+      const bid = book?.bid ?? null;
+      const ask = book?.ask ?? null;
+
+      let shown = null;
+      const mode = priceMode.value;
+      if (mode === "ask") shown = ask;
+      else if (mode === "bid") shown = bid;
+      else if (mode === "mid") {
+        if (bid != null && ask != null) shown = (bid + ask) / 2;
+      }
+
+      const card = document.createElement("div");
+      card.className = "card";
+      card.innerHTML = `
+        <div class="row">
+          <div class="sym">${s.label} <span class="badge">${s.key.toUpperCase()}</span></div>
+        </div>
+        <div class="price">${fmtPrice(shown)}</div>
+        <div class="meta">
+          <div>Bid: <b>${fmtPrice(bid)}</b> / Ask: <b>${fmtPrice(ask)}</b></div>
+          <div>Slug: ${m?.slug ?? "—"}</div>
+          <div>UP token_id: ${tokenId ?? "—"}</div>
+          <div>Last book: ${book?.tsMs ? new Date(book.tsMs).toLocaleTimeString() : "—"}</div>
+        </div>
+      `;
+      grid.appendChild(card);
+    }
+    lastRefresh.textContent = "화면 갱신: " + nowKSTString();
+  }
+
+  // -------- Gamma: 최신 활성 15m 이벤트/마켓 찾기 --------
+  async function fetchActive15mUpDownMarkets() {
+    // 최신 이벤트를 넉넉히 가져와서 slug prefix로 필터링
+    const url = `${GAMMA}/events?order=id&ascending=false&closed=false&limit=200`;
+    const res = await fetch(url);
+    if (!res.ok) throw new Error("Gamma events fetch failed: " + res.status);
+    const events = await res.json();
+
+    // events 배열에서 각 심볼에 해당하는 최신 slugPrefix 이벤트를 찾고,
+    // 이벤트 내부 시장들에서 YES/UP 토큰ID를 확보
+    for (const s of SYMBOLS) {
+      const ev = events.find(e => typeof e?.slug === "string" && e.slug.startsWith(s.slugPrefix));
+      if (!ev) continue;
+
+      // 이벤트에 markets가 포함되는 케이스가 많음(문서: events가 markets를 포함) :contentReference[oaicite:5]{index=5}
+      const markets = ev?.markets || [];
+      const market = markets[0] || null;
+
+      // “UP/YES 토큰” 파싱(스키마 변동 가능 → 방어적)
+      // 1) market.tokens[] 형태를 우선
+      // 2) market.outcomes / market.tokenIds 등 대안
+      let upTokenId = null;
+
+      const tokens = market?.tokens || market?.outcomes || ev?.tokens || [];
+      if (Array.isArray(tokens)) {
+        // 일반적으로 outcome/label/text가 "Yes" 또는 "UP"에 해당
+        const upTok = tokens.find(t => {
+          const o = (t?.outcome || t?.name || t?.label || t?.title || "").toString().toLowerCase();
+          return o === "yes" || o === "up";
+        }) || tokens.find(t => {
+          const o = (t?.outcome || t?.name || t?.label || t?.title || "").toString().toLowerCase();
+          return o.includes("yes") || o.includes("up");
+        });
+        upTokenId = upTok?.token_id || upTok?.tokenId || upTok?.id || null;
+      }
+
+      // fallback: market의 yesTokenId 같은 필드가 있을 수 있음
+      upTokenId = upTokenId || market?.yesTokenId || market?.yes_token_id || null;
+
+      state.markets[s.key] = {
+        slug: ev.slug,
+        title: ev.title || ev.question || s.label,
+        eventId: ev.id ?? null,
+        marketId: market?.conditionId || market?.condition_id || market?.id || null,
+        upTokenId,
+      };
+    }
+  }
+
+  // -------- CLOB WebSocket: book 업데이트 구독 --------
+  function connectCLOB() {
+    const tokenIds = SYMBOLS
+      .map(s => state.markets[s.key]?.upTokenId)
+      .filter(Boolean);
+
+    if (tokenIds.length === 0) {
+      setBadge("warn", "WS: no token_ids (Gamma parse needed)");
+      render();
+      return;
+    }
+
+    const ws = new WebSocket(CLOB_WSS);
+    state.ws = ws;
+
+    ws.onopen = () => {
+      setBadge("ok", "WS: connected");
+      // docs: market 채널 구독은 type:"market", assets_ids:[...] :contentReference[oaicite:6]{index=6}
+      ws.send(JSON.stringify({
+        type: "market",
+        assets_ids: tokenIds
+      }));
+    };
+
+    ws.onmessage = (evt) => {
+      try {
+        const msg = JSON.parse(evt.data);
+
+        // docs 예시: event_type="book", bids/asks(또는 buys/sells) 포함 :contentReference[oaicite:7]{index=7}
+        if (msg?.event_type === "book") {
+          const tokenId = msg.asset_id;
+          const bids = msg.bids || msg.buys || [];
+          const asks = msg.asks || msg.sells || [];
+
+          const bestBid = Array.isArray(bids) && bids.length ? Number(bids[0].price) : null;
+          const bestAsk = Array.isArray(asks) && asks.length ? Number(asks[0].price) : null;
+
+          state.books[tokenId] = {
+            bid: Number.isFinite(bestBid) ? bestBid : null,
+            ask: Number.isFinite(bestAsk) ? bestAsk : null,
+            tsMs: msg.timestamp ? Number(msg.timestamp) : Date.now()
+          };
+          render();
+        }
+      } catch (e) {
+        // ignore parse errors
+      }
+    };
+
+    ws.onerror = () => {
+      setBadge("err", "WS: error");
+    };
+
+    ws.onclose = () => {
+      setBadge("warn", "WS: closed (reconnecting...)");
+      // 단순 재연결 (정적 페이지 환경에서 최소한의 복원력)
+      setTimeout(() => connectCLOB(), 1500);
+    };
+  }
+
+  // -------- 초기화 --------
+  async function init() {
+    setBadge("", "WS: connecting...");
+    try {
+      await fetchActive15mUpDownMarkets();
+    } catch (e) {
+      setBadge("err", "Gamma fetch failed");
+      console.error(e);
+    }
+    render();
+    connectCLOB();
+
+    // 15분 마켓은 롤오버되므로,
+    // 60초마다 Gamma를 다시 조회해 token_id가 바뀌면 WS 재구독하는 것이 안전
+    setInterval(async () => {
+      try {
+        const before = JSON.stringify(state.markets);
+        await fetchActive15mUpDownMarkets();
+        const after = JSON.stringify(state.markets);
+        if (before !== after) {
+          // 토큰/슬러그가 바뀌면 ws 재연결
+          try { state.ws?.close(); } catch {}
+        }
+        render();
+      } catch (e) {
+        console.error("periodic refresh failed:", e);
+      }
+    }, 60_000);
+  }
+
+  priceMode.addEventListener("change", render);
+  init();
+</script>
+</body>
+</html>
